@@ -8,7 +8,7 @@
   // ---------- 저장소 ----------
   const KEY = "smartcity.v1";
   const S = Object.assign(
-    { myCoupons: [], favStops: ["BS101"], eventFav: [], reservations: [], reports: [], partnerStores: [], partnerCoupons: [], autoJump: true, sound: true,
+    { myCoupons: [], favStops: ["BS101"], eventFav: [], reservations: [], reports: [], partnerStores: [], partnerCoupons: [], autoJump: true, sound: true, busLive: { key: "", where: "gps" },
       money: window.CITY_DATA.money.start, txs: [], bookings: [], watches: [], freed: [] },
     (() => { try { return JSON.parse(localStorage.getItem(KEY) || "{}"); } catch { return {}; } })()
   );
@@ -84,11 +84,146 @@
     return h % 10 < 6 ? "full" : "free";
   }
 
-  // 버스 도착: 로딩 시점의 first(분) 기준으로 배차간격마다 반복
+  // 버스 도착 (초)
+  // - 실시간(TAGO): 받아온 시점의 남은 시간에서 경과 시간을 빼서 계속 줄어들게 표시
+  // - 예시 데이터: 로딩 시점의 first(분) 기준으로 배차간격마다 반복
   function etaSec(r) {
+    if (r.live) return Math.max(0, Math.round(r.eta - (Date.now() - r.at) / 1000));
     const p = r.interval * 60;
     const el = Math.floor((Date.now() - LOAD) / 1000);
     return (((r.first * 60 - el) % p) + p) % p;
+  }
+  function nextSec(r) {
+    if (r.live) return r.nextEta == null ? null : Math.max(0, Math.round(r.nextEta - (Date.now() - r.at) / 1000));
+    return etaSec(r) + r.interval * 60;
+  }
+  const routeDesc = (r) => (r.live ? (r.left ? `${r.left}정거장 전` : "곧 도착") : `${r.dest} 방면`);
+
+  // ---------- 실시간 버스 (국토교통부 TAGO) ----------
+  // 인증키는 이용자가 앱에서 입력 → 이 기기(localStorage)에만 저장. 저장소(GitHub)에는 키가 없다.
+  const BUS_PRESETS = {
+    "대전 시청": [36.3504, 127.3845], "부산 시청": [35.1798, 129.075], "대구 시청": [35.8714, 128.6014],
+    "광주 시청": [35.1601, 126.8514], "수원 시청": [37.2636, 127.0286], "세종 시청": [36.48, 127.289],
+  };
+  const BUS = { status: "off", msg: "", stops: [], pos: null, stopsAt: 0, updatedAt: 0, loading: false, gen: 0 };
+  const liveOn = () => !!S.busLive?.key;
+  const busStops = () => (BUS.stops.length && (BUS.status === "ok" || BUS.status === "loading") ? BUS.stops : D.busStops);
+  const busIsLive = () => BUS.stops.length > 0 && BUS.status === "ok";
+
+  function getPos() {
+    const w = S.busLive.where;
+    if (w !== "gps") return Promise.resolve(BUS_PRESETS[w] || BUS_PRESETS["대전 시청"]);
+    return new Promise((res, rej) => {
+      if (!navigator.geolocation) return rej(new Error("이 기기는 위치 기능을 지원하지 않아요. 테스트 지역을 골라 주세요."));
+      navigator.geolocation.getCurrentPosition(
+        (p) => res([p.coords.latitude, p.coords.longitude]),
+        (e) => rej(new Error(e.code === 1 ? "위치 권한이 꺼져 있어요. 브라우저 설정에서 허용하거나 테스트 지역을 골라 주세요." : "현재 위치를 찾지 못했어요. 잠시 후 다시 시도해 주세요.")),
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+      );
+    });
+  }
+
+  async function refreshStops(gen) {
+    const [lat, lng] = await getPos();
+    const list = await TagoBus.nearbyStops(S.busLive.key, lat, lng);
+    if (gen !== BUS.gen) return; // 그 사이 설정이 바뀜
+    const old = new Map(BUS.stops.map((s) => [s.id, s]));
+    const kx = Math.cos((lat * Math.PI) / 180) * 111320;
+    BUS.pos = { lat, lng };
+    BUS.stopsAt = Date.now();
+    BUS.stops = list.slice(0, 8).map((s) => ({
+      ...s, live: true, facilities: [], nearby: [],
+      x: Math.round((s.lng - lng) * kx), y: Math.round(-(s.lat - lat) * 110540),
+      routes: old.get(s.id)?.routes || [], fetchedAt: old.get(s.id)?.fetchedAt || 0, error: null,
+    }));
+  }
+
+  async function refreshArrivals(stops) {
+    await Promise.all(stops.map(async (s) => {
+      try { s.routes = await TagoBus.arrivals(S.busLive.key, s.cityCode, s.id); s.fetchedAt = Date.now(); s.error = null; }
+      catch (e) {
+        s.error = e.message;
+        if (["20", "22", "30", "31", "network"].includes(e.code)) throw e; // 키·한도·연결 문제는 화면 전체 오류로
+      }
+    }));
+  }
+
+  // 자동 갱신 대상: 즐겨찾기 + 가까운 3곳 (하루 호출 한도를 아끼기 위해 최대 4곳)
+  const autoTargets = () => [...new Set([...BUS.stops.filter((s) => S.favStops.includes(s.id)), ...BUS.stops.slice(0, 3)])].slice(0, 4);
+
+  // 설정을 바꾸면 gen이 올라가고, 진행 중이던 예전 요청 결과는 버림
+  async function busRefresh(forceStops) {
+    if (!liveOn() || BUS.loading) return;
+    const gen = BUS.gen;
+    BUS.loading = true;
+    if (!BUS.stops.length) { BUS.status = "loading"; rerenderBus(); }
+    let status = "ok", msg = "";
+    try {
+      if (forceStops || !BUS.stops.length || Date.now() - BUS.stopsAt > 5 * 60e3) await refreshStops(gen);
+      if (gen !== BUS.gen) return;
+      if (!BUS.stops.length) { status = "empty"; msg = "주변 500m 안에 조회되는 정류장이 없어요. 서울은 TAGO에서 제공하지 않아 조회되지 않을 수 있어요."; }
+      else await refreshArrivals(autoTargets());
+    } catch (e) {
+      status = "error"; msg = e.message || "알 수 없는 오류";
+    } finally {
+      if (gen === BUS.gen) BUS.loading = false;
+    }
+    if (gen !== BUS.gen) return;
+    Object.assign(BUS, { status, msg, updatedAt: Date.now() });
+    rerenderBus();
+  }
+  function busReset(status) {
+    BUS.gen++;
+    Object.assign(BUS, { status, msg: "", stops: [], pos: null, stopsAt: 0, updatedAt: 0, loading: false });
+  }
+  // 입력 중이 아닐 때만 화면 갱신, 열린 정류장 상세는 그 자리에서 갱신
+  function rerenderBus() {
+    const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName);
+    if (["home", "bus"].includes(UI.tab) && !typing) render();
+    if (UI.openStop && $("#sheetBg").classList.contains("show") && $("#sheet [data-stop-sheet]")) stopSheet(UI.openStop, true);
+  }
+  function busStale() { return liveOn() && !BUS.loading && Date.now() - BUS.updatedAt > 55e3; }
+  setInterval(() => { if (!document.hidden && ["home", "bus"].includes(UI.tab) && busStale()) busRefresh(); }, 60e3);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && busStale()) busRefresh(); });
+
+  function busStatusCard() {
+    const upd = BUS.updatedAt ? new Date(BUS.updatedAt).toLocaleTimeString("ko-KR") : "";
+    const where = S.busLive.where === "gps" ? "현재 위치" : esc(S.busLive.where);
+    if (!liveOn()) return `<div class="card row" style="background:var(--brand-soft)"><span style="font-size:26px">🛰️</span>
+      <div class="grow"><b>실시간 버스 연결하기</b><div class="muted">지금은 예시 데이터예요. 공공데이터포털 인증키를 넣으면 내 주변 실제 버스가 나와요.</div></div>
+      <button class="btn sm" data-act="busSetup">연결</button></div>`;
+    if (BUS.status === "loading") return `<div class="card muted">📡 ${where} 주변 정류장과 도착 정보를 불러오는 중…</div>`;
+    if (BUS.status === "error" || BUS.status === "empty") return `<div class="card" style="background:var(--bad-soft)">
+      <b style="color:var(--bad)">${BUS.status === "empty" ? "정류장을 찾지 못했어요" : "실시간 정보를 불러오지 못했어요"}</b><div class="muted" style="margin:4px 0 8px">${esc(BUS.msg)}</div>
+      <div class="muted" style="margin-bottom:8px">아래는 예시 데이터예요.</div>
+      <div class="row"><button class="btn sm grow" data-act="busRefresh">다시 시도</button><button class="btn sm ghost grow" data-act="busSetup">설정</button></div></div>`;
+    return `<div class="card row" style="background:var(--ok-soft)"><span style="font-size:22px">📡</span>
+      <div class="grow"><b style="color:var(--ok)">실시간 · ${where} 기준</b><div class="muted">${upd} 갱신 · 1분마다 자동 · 국토교통부 TAGO</div></div>
+      <button class="icon-btn" data-act="busRefresh" aria-label="새로고침">${BUS.loading ? "⏳" : "🔄"}</button>
+      <button class="icon-btn" data-act="busSetup" aria-label="설정">⚙️</button></div>`;
+  }
+
+  function busSetupSheet() {
+    const cur = S.busLive;
+    openSheet(`<h2>🛰️ 실시간 버스 연결</h2>
+      <div class="muted">국토교통부 TAGO 버스 정보(공공데이터포털)를 사용해요. 인증키는 <b>이 기기에만 저장</b>되고, 공공데이터포털 조회에만 쓰여요.</div>
+      <div class="card" style="margin-top:12px;background:#fafbfd"><b>인증키 받는 법 (무료, 5분)</b>
+        <ol style="line-height:1.8;padding-left:20px;margin:6px 0 0;font-size:14px">
+          <li>공공데이터포털(data.go.kr) 가입·로그인</li>
+          <li><b>국토교통부_(TAGO)_버스도착정보</b>와 <b>국토교통부_(TAGO)_버스정류소정보</b> 두 개를 각각 활용신청 (자동 승인)</li>
+          <li>마이페이지 → 데이터 활용 → 개인 API 인증키(Decoding)를 복사해 아래에 붙여넣기</li></ol>
+        <a href="https://www.data.go.kr/tcs/dss/selectDataSetList.do?keyword=TAGO%20%EB%B2%84%EC%8A%A4" target="_blank" rel="noopener">공공데이터포털에서 TAGO 버스 찾기 ↗</a>
+        <div class="muted" style="font-size:12px;margin-top:4px">발급 직후에는 키가 등록되기까지 1~2시간 걸릴 수 있어요.</div></div>
+      <form id="busForm">
+        <label class="field"><span>인증키</span><input name="key" value="${esc(cur.key || "")}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="공공데이터포털 인증키 붙여넣기" required /></label>
+        <label class="field"><span>기준 위치</span><select name="where">
+          <option value="gps" ${cur.where === "gps" ? "selected" : ""}>📍 내 현재 위치 (GPS)</option>
+          ${Object.keys(BUS_PRESETS).map((k) => `<option ${cur.where === k ? "selected" : ""}>${k}</option>`).join("")}
+        </select></label>
+        <div class="muted" style="font-size:12px;margin:-4px 0 12px">서울은 TAGO에서 제공하지 않아요. PC에서 시험할 때는 테스트 지역을 골라 보세요.</div>
+        <button class="btn block">저장하고 연결</button>
+      </form>
+      ${cur.key ? `<button class="btn block gray" style="margin-top:8px" data-act="busOff">연결 끊기 (키 삭제)</button>` : ""}`);
   }
   const fmtEta = (s) => (s < 60 ? "곧 도착" : `${Math.floor(s / 60)}분 ${String(s % 60).padStart(2, "0")}초`);
 
@@ -140,6 +275,7 @@
     $("#title").innerHTML = `${t}<small>${s}</small>`;
     render();
     view.scrollTop = 0;
+    if ((tab === "bus" || tab === "home") && busStale()) busRefresh();
   }
 
   function render() {
@@ -152,8 +288,9 @@
 
   // ---------- 홈 ----------
   function home() {
-    const stop = [...D.busStops].sort(byDist)[0];
+    const stop = [...busStops()].sort(byDist)[0];
     const next = [...stop.routes].sort((a, b) => etaSec(a) - etaSec(b))[0];
+    const liveTag = busIsLive() ? `<span class="chip" style="background:rgba(255,255,255,.22);color:#fff">📡 실시간</span>` : "";
     const freePark = [...D.parking].sort(byDist).slice(0, 2);
     const ongoing = allEvents().filter((e) => evStatus(e) === "진행중");
     const openFood = D.restaurants.filter(isOpen).length;
@@ -167,13 +304,13 @@
       ${live.alert && alive(live.alert) ? alertCard(true) : ""}
 
       <div class="hero">
-        <div class="muted">${greet}, ${D.user.name}님</div>
-        <h2>가장 가까운 <b>${stop.name}</b> 정류장<br/>${next.no}번 <span data-eta="${stop.id}|${next.no}"></span></h2>
+        <div class="muted">${greet}, ${D.user.name}님 ${liveTag}</div>
+        <h2>가장 가까운 <b>${esc(stop.name)}</b> 정류장<br/>${next ? `${esc(next.no)}번 <span data-eta="${esc(stop.id)}|${esc(next.no)}"></span>` : stop.fetchedAt ? "도착 예정 버스 없음" : "도착 정보 불러오는 중…"}</h2>
         <button class="btn sm" style="background:#fff;color:var(--brand)" data-act="stop" data-id="${stop.id}">정류장 전체 보기</button>
       </div>
 
       <div class="quick">
-        <button data-act="tab" data-v="bus"><span class="ico">🚌</span>버스<small>정류장 ${D.busStops.length}곳</small></button>
+        <button data-act="tab" data-v="bus"><span class="ico">🚌</span>버스<small>정류장 ${busStops().length}곳</small></button>
         <button data-act="tab" data-v="benefit"><span class="ico">🎟️</span>쿠폰<small>${allCoupons().length}장 발행중</small></button>
         <button data-act="benefitSeg" data-v="event"><span class="ico">🛍️</span>행사<small>진행중 ${ongoing.length}건</small></button>
         <button data-act="tab" data-v="parking"><span class="ico">🅿️</span>주차<small>${D.parking.length}곳</small></button>
@@ -243,7 +380,7 @@
       ${D.parking.map((p) => pin(p, "#7b5cd6", "park", "P")).join("")}
       ${D.restaurants.map((r) => pin(r, "#f08a24", "rest", "🍴")).join("")}
       ${allStores().filter((s) => s.x != null).map((s) => pin(s, "#1e9e55", "store", "🎁")).join("")}
-      ${D.busStops.map((b) => pin(b, "#1f6feb", "stop", "🚌")).join("")}
+      ${busStops().map((b) => pin(b, "#1f6feb", "stop", "🚌")).join("")}
       <circle cx="0" cy="0" r="34" fill="#1f6feb" opacity=".18"><animate attributeName="r" values="20;42;20" dur="2.4s" repeatCount="indefinite"/></circle>
       <circle cx="0" cy="0" r="12" fill="#1f6feb" stroke="#fff" stroke-width="5"/>
     </svg>
@@ -257,7 +394,7 @@
     if (!k) return "";
     const hit = (s) => s.toLowerCase().includes(k);
     const items = [
-      ...D.busStops.filter((b) => hit(b.name) || b.routes.some((r) => hit(r.no))).map((b) => ["🚌", b.name + " 정류장", "stop", b.id]),
+      ...busStops().filter((b) => hit(b.name) || b.routes.some((r) => hit(r.no))).map((b) => ["🚌", b.name + " 정류장", "stop", b.id]),
       ...allStores().filter((s) => hit(s.name) || hit(s.cat)).map((s) => ["🎁", s.name, "store", s.id]),
       ...D.parking.filter((p) => hit(p.name)).map((p) => ["🅿️", p.name, "park", p.id]),
       ...D.restaurants.filter((r) => hit(r.name) || hit(r.cat) || hit(r.menu)).map((r) => ["🍽️", r.name, "rest", r.id]),
@@ -271,15 +408,18 @@
 
   // ---------- 버스 ----------
   function arrivals(stop) {
+    if (stop.live && !stop.fetchedAt) return stop.error ? `<div class="muted" style="padding:8px 0">⚠️ ${esc(stop.error)}</div>`
+      : `<div class="muted" style="padding:8px 0">${UI.tab === "bus" && !autoTargets().includes(stop) ? `<button class="btn sm ghost" data-act="stop" data-id="${esc(stop.id)}">도착 정보 보기</button>` : "도착 정보 불러오는 중…"}</div>`;
+    if (!stop.routes.length) return `<div class="muted" style="padding:8px 0">지금 도착 예정인 버스가 없어요</div>`;
     return [...stop.routes].sort((a, b) => etaSec(a) - etaSec(b)).map((r) => {
-      const key = `${stop.id}|${r.no}`;
+      const key = esc(`${stop.id}|${r.no}`);
       const crowd = { 여유: "green", 보통: "orange", 혼잡: "red" }[r.crowd];
       return `<div class="arrive" data-focus="bus-${key}">
-        <div class="route-no route-${r.type}">${r.no}</div>
-        <div class="grow"><div style="font-weight:700">${r.dest} 방면</div>
-          <span class="chip ${crowd}">${r.crowd}</span>${r.lowFloor ? `<span class="chip blue">♿ 저상</span>` : ""}<span class="chip">${r.type}</span></div>
+        <div class="route-no route-${r.type}">${esc(r.no)}</div>
+        <div class="grow"><div style="font-weight:700">${esc(routeDesc(r))}</div>
+          ${r.crowd ? `<span class="chip ${crowd}">${r.crowd}</span>` : ""}${r.lowFloor ? `<span class="chip blue">♿ 저상</span>` : ""}<span class="chip">${esc(r.typeLabel || r.type)}</span></div>
         <div class="eta"><b data-eta="${key}"></b><div class="muted" data-eta2="${key}"></div>
-          <button class="btn sm ${alarms[key] ? "" : "ghost"}" style="margin-top:4px" data-act="alarm" data-id="${key}">${alarms[key] ? "🔔 알림중" : "🔕 알림"}</button></div>
+          <button class="btn sm ${alarms[`${stop.id}|${r.no}`] ? "" : "ghost"}" style="margin-top:4px" data-act="alarm" data-id="${key}">${alarms[`${stop.id}|${r.no}`] ? "🔔 알림중" : "🔕 알림"}</button></div>
       </div>`;
     }).join("");
   }
@@ -287,31 +427,36 @@
   function stopCard(stop) {
     const fav = S.favStops.includes(stop.id);
     return `<div class="card">
-      <div class="row"><div class="grow"><div style="font-weight:800;font-size:17px">${stop.name}</div>
-        <div class="muted">${stop.code} · ${fmtDist(dist(stop))} · 도보 ${walk(dist(stop))}</div></div>
-        <button class="icon-btn" data-act="favStop" data-id="${stop.id}">${fav ? "⭐" : "☆"}</button>
-        <button class="icon-btn" data-act="stop" data-id="${stop.id}">상세</button></div>
+      <div class="row"><div class="grow"><div style="font-weight:800;font-size:17px">${esc(stop.name)}</div>
+        <div class="muted">${stop.code ? esc(stop.code) + " · " : ""}${fmtDist(dist(stop))} · 도보 ${walk(dist(stop))}</div></div>
+        <button class="icon-btn" data-act="favStop" data-id="${esc(stop.id)}">${fav ? "⭐" : "☆"}</button>
+        <button class="icon-btn" data-act="stop" data-id="${esc(stop.id)}">상세</button></div>
       <div style="margin-top:8px">${arrivals(stop)}</div>
     </div>`;
   }
 
   function bus() {
-    const stops = [...D.busStops].sort((a, b) => (S.favStops.includes(b.id) - S.favStops.includes(a.id)) || byDist(a, b));
-    return `<div class="card muted" style="background:var(--brand-soft);color:var(--brand)">🔔 노선별 <b>알림</b>을 켜면 도착 2분 전에 알려드려요. ⭐ 즐겨찾기 정류장이 위에 표시됩니다.</div>
+    const stops = [...busStops()].sort((a, b) => (S.favStops.includes(b.id) - S.favStops.includes(a.id)) || byDist(a, b));
+    return busStatusCard() + `<div class="card muted" style="background:var(--brand-soft);color:var(--brand)">🔔 노선별 <b>알림</b>을 켜면 도착 2분 전에 알려드려요. ⭐ 즐겨찾기 정류장이 위에 표시됩니다.</div>
       ${stops.map(stopCard).join("")}`;
   }
 
-  function stopSheet(id) {
-    const s = D.busStops.find((b) => b.id === id);
-    openSheet(`<h2>🚌 ${s.name} 정류장</h2><div class="muted">${s.code} · ${fmtDist(dist(s))} · 도보 ${walk(dist(s))}</div>
-      <div class="sec-title"><h2>실시간 도착</h2></div>${arrivals(s)}
+  function stopSheet(id, refreshOnly) {
+    const s = busStops().find((b) => b.id === id);
+    if (!s) return;
+    UI.openStop = id;
+    // 자동 갱신 대상이 아닌 정류장은 열 때 도착 정보를 받아옴
+    if (!refreshOnly && s.live && Date.now() - s.fetchedAt > 55e3 && !BUS.loading) {
+      refreshArrivals([s]).catch((e) => { s.error = e.message; }).finally(() => rerenderBus());
+    }
+    openSheet(`<div data-stop-sheet></div><h2>🚌 ${esc(s.name)} 정류장</h2><div class="muted">${s.code ? esc(s.code) + " · " : ""}${fmtDist(dist(s))} · 도보 ${walk(dist(s))}${s.live ? " · 📡 실시간" : ""}</div>
+      <div class="sec-title"><h2>${s.live ? "실시간 도착" : "도착 정보 (예시)"}</h2></div>${arrivals(s)}
       <div class="sec-title"><h2>정류장 부대서비스</h2></div>
-      <div>${s.facilities.map((f) => `<span class="chip green">✔ ${f}</span>`).join("")}</div>
-      <div class="sec-title"><h2>정류장 주변</h2></div>
-      <div>${s.nearby.map((n) => `<span class="chip">${n}</span>`).join("")}</div>
+      <div>${s.facilities.length ? s.facilities.map((f) => `<span class="chip green">✔ ${f}</span>`).join("") : `<span class="muted">지자체 스마트쉘터 정보와 연동되면 표시돼요</span>`}</div>
+      ${s.nearby.length ? `<div class="sec-title"><h2>정류장 주변</h2></div><div>${s.nearby.map((n) => `<span class="chip">${n}</span>`).join("")}</div>` : ""}
       <div class="row" style="margin-top:16px">
-        <button class="btn ghost grow" data-act="report" data-v="정류장 시설 고장" data-loc="${s.name} 정류장">시설 고장 신고</button>
-        <button class="btn grow" data-act="route" data-id="${s.name} 정류장">길찾기</button></div>`);
+        <button class="btn ghost grow" data-act="report" data-v="정류장 시설 고장" data-loc="${esc(s.name)} 정류장">시설 고장 신고</button>
+        <button class="btn grow" data-act="route" data-id="${esc(s.name)} 정류장">길찾기</button></div>`);
     tick();
   }
 
@@ -772,20 +917,22 @@
   function tick() {
     document.querySelectorAll("[data-eta]").forEach((el) => {
       const [sid, no] = el.dataset.eta.split("|");
-      const r = D.busStops.find((b) => b.id === sid).routes.find((x) => x.no === no);
+      const r = busStops().find((b) => b.id === sid)?.routes.find((x) => x.no === no);
+      if (!r) return;
       const s = etaSec(r);
       el.textContent = fmtEta(s);
       el.classList.toggle("soon", s < 120);
       const sub = document.querySelector(`[data-eta2="${el.dataset.eta}"]`);
-      if (sub) sub.textContent = `다음 ${Math.floor((s + r.interval * 60) / 60)}분 후`;
+      const n = nextSec(r);
+      if (sub) sub.textContent = n == null ? "" : `다음 ${Math.floor(n / 60)}분 후`;
     });
-    D.busStops.forEach((b) => b.routes.forEach((r) => {
+    busStops().forEach((b) => b.routes.forEach((r) => {
       const key = `${b.id}|${r.no}`, a = alarms[key];
       if (!a) return;
       const s = etaSec(r);
       if (s <= 120 && !a.fired) {
         a.fired = true;
-        emit({ icon: "🚌", title: `${r.no}번 버스 곧 도착 (${fmtEta(s)})`, body: `${b.name} 정류장 · ${r.dest} 방면 · 도보 ${walk(dist(b))}`,
+        emit({ icon: "🚌", title: `${r.no}번 버스 곧 도착 (${fmtEta(s)})`, body: `${b.name} 정류장 · ${routeDesc(r)} · 도보 ${walk(dist(b))}`,
           cta: "도착 정보 보기", target: { tab: "bus", focus: `bus-${key}` } });
       }
       if (s > 150) a.fired = false;
@@ -1011,10 +1158,12 @@
         target: { tab: "benefit", reset: { benefitSeg: "event" }, focus: `event-${e.id}` } });
     },
     bus() {
-      const stop = D.busStops.find((b) => S.favStops.includes(b.id)) || [...D.busStops].sort(byDist)[0];
+      const stops = busStops().filter((b) => b.routes.length);
+      const stop = stops.find((b) => S.favStops.includes(b.id)) || [...stops].sort(byDist)[0];
+      if (!stop) return;
       const r = [...stop.routes].sort((a, b) => etaSec(a) - etaSec(b))[0];
       const s = etaSec(r);
-      emit({ icon: "🚌", title: s < 60 ? `${r.no}번 버스 곧 도착` : `${r.no}번 ${fmtEta(s)} 후 도착`, body: `즐겨찾는 ${stop.name} 정류장 · ${r.dest} 방면 · 혼잡도 ${r.crowd}`, cta: "도착 정보 보기",
+      emit({ icon: "🚌", title: s < 60 ? `${r.no}번 버스 곧 도착` : `${r.no}번 ${fmtEta(s)} 후 도착`, body: `${S.favStops.includes(stop.id) ? "즐겨찾는 " : ""}${stop.name} 정류장 · ${routeDesc(r)}${r.crowd ? ` · 혼잡도 ${r.crowd}` : ""}`, cta: "도착 정보 보기",
         target: { tab: "bus", focus: `bus-${stop.id}|${r.no}` } });
     },
   };
@@ -1181,6 +1330,12 @@
         break;
       case "sosGo": closeSheet(); toast("🚨 관제센터에 연결됐어요. 주변 CCTV가 현재 위치를 비추고 있어요 (데모)"); break;
       case "close": closeSheet(); break;
+      case "busSetup": busSetupSheet(); break;
+      case "busRefresh": busRefresh(true); break;
+      case "busOff":
+        S.busLive = { ...S.busLive, key: "" }; save();
+        busReset("off");
+        closeSheet(); render(); toast("실시간 연결을 끊고 인증키를 지웠어요"); break;
       case "install":
         if (INSTALL.prompt) {
           const p = INSTALL.prompt; INSTALL.prompt = null;
@@ -1215,6 +1370,14 @@
   });
   document.addEventListener("submit", (e) => {
     if (e.target.id === "payForm") { e.preventDefault(); return doPay(); }
+    if (e.target.id === "busForm") {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      S.busLive = { key: String(f.get("key")).trim(), where: f.get("where") }; save();
+      busReset("loading");
+      closeSheet(); go("bus"); busRefresh(true);
+      return;
+    }
     if (e.target.id !== "reportForm") return;
     e.preventDefault();
     const f = new FormData(e.target);
@@ -1250,4 +1413,5 @@
 
   updateWallet();
   go(TITLES[startTab] ? startTab : "home");
+  if (liveOn()) busRefresh(true);
 })();
