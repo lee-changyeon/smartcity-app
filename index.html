@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#1f6feb" />
+  <title>스마트시티 · 우리동네 한 앱</title>
+  <meta name="claude:search" content="스마트시티 생활정보 모바일 앱 시제품. 버스 도착, 상가 쿠폰과 무상서비스, 대형매장 행사, 주차장, 음식점, 재난 대피소와 안심귀가, 민원 안내와 공공시설 예약, 지역화폐 결제를 하단 탭으로 오가며 쓴다. 실시간 이벤트가 생기면 알림 배너가 뜨고 해당 화면으로 이동한다. 파란색 카드형 휴대폰 화면 디자인의 도시 통합 앱." />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="icons/favicon-32.png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="우리동네" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="phone">
+    <header class="top">
+      <h1 id="title">우리동네 한 앱<small id="subtitle">중앙동 · 현재 위치 기준</small></h1>
+      <button class="icon-btn" id="walletBtn" aria-label="내 지갑">💳 <span id="walletMoney">0</span> <span class="badge" id="walletCount">0</span></button>
+      <button class="icon-btn" id="bellBtn" aria-label="실시간 알림">🔔 <span class="badge" id="bellCount" hidden>0</span></button>
+      <button class="icon-btn" id="ownerBtn" aria-label="사업주 메뉴">🏪</button>
+    </header>
+
+    <main id="view"></main>
+
+    <nav class="tabs" id="tabs">
+      <button data-tab="home" class="on"><span class="ico">🏠</span>홈</button>
+      <button data-tab="bus"><span class="ico">🚌</span>버스</button>
+      <button data-tab="benefit"><span class="ico">🎁</span>혜택</button>
+      <button data-tab="parking"><span class="ico">🅿️</span>주차</button>
+      <button data-tab="food"><span class="ico">🍽️</span>맛집</button>
+      <button data-tab="safety"><span class="ico">🚨</span>안전</button>
+      <button data-tab="civil"><span class="ico">🏛️</span>민원</button>
+    </nav>
+
+    <div class="sheet-bg" id="sheetBg"><div class="sheet" id="sheet"></div></div>
+    <div class="toast" id="toast"></div>
+    <div class="pop-layer" id="banner" role="alert"></div>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

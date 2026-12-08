@@ -1,0 +1,24 @@
+{
+  "name": "우리동네 한 앱 · 스마트시티",
+  "short_name": "우리동네",
+  "description": "버스, 상가 혜택, 행사, 주차, 맛집, 재난·안전, 민원·시설예약, 지역화폐를 한 앱에서",
+  "id": "./",
+  "start_url": "./?source=pwa",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f3f5f9",
+  "theme_color": "#1f6feb",
+  "lang": "ko",
+  "categories": ["navigation", "lifestyle", "travel"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "버스 도착", "short_name": "버스", "url": "./?tab=bus", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "주차장", "short_name": "주차", "url": "./?tab=parking", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "재난·안전", "short_name": "안전", "url": "./?tab=safety", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] }
+  ]
+}
