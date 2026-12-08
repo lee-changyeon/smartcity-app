@@ -1,5 +1,5 @@
 /* 서비스 워커: 앱 파일을 휴대폰에 저장해 두고(오프라인 실행), 다음 실행 때 새 버전으로 갱신 */
-const CACHE = "smartcity-v1";
+const CACHE = "smartcity-v2";
 const FILES = [
   "./",
   "./index.html",
